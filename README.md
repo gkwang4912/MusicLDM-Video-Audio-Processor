@@ -1,234 +1,207 @@
-# MusicLDM 影片音訊風格轉換系統
+# MusicLDM Video Audio Processor
 
 ## 專案總覽 (Project Overview)
-本專案是一個自動化的影片音訊處理系統，利用 **MusicLDM** (基於 Latent Diffusion Models 的音樂生成模型) 技術，將影片中的原始音訊進行風格轉換或重製。
-
-- **專案用途**：自動提取影片音訊，透過加噪與降噪 (SDEdit) 方法，根據文字提示 (Prompt) 重新生成高品質的背景音樂或音效，並合併回影片中。
-- **解決的問題**：解決傳統音訊編輯需手動調整的繁瑣，透過 AI 生成與現有音訊結構相似但風格不同的新音訊。
-- **使用對象**：影像創作者、AI 音訊研究人員、需要快速替換影片配樂的使用者。
-- **專案性質**：多媒體處理工具 (Python Script / Pipeline)。
+本專案為一個基於 MusicLDM 擴散模型的影片音訊風格轉換處理工具。
+其主要目的是自動從輸入影片中提取音訊，透過 Latent Diffusion Model (LDM) 進行加噪 (Add Noise) 與降噪 (Denoise) 重建，最後將處理後的音訊合併回影片中。
+此工具適用於需要對影片配樂進行風格化處理或音訊重生成的開發者與研究人員。
+本專案性質為：Tool / Script。
 
 ## 系統架構說明 (Architecture Overview)
-本系統主要由三個核心 Python 腳本組成，透過 `process_video.py` 作為總控制器 (Orchestrator)，協調 FFmpeg 進行媒體處理，並調用 `add_noise.py` 與 `denoise.py` 進行 AI 推論。
+本系統主要由三個 Python 腳本協同運作：`process_video.py` 作為核心控制器，負責檔案管理與流程調度；`add_noise.py` 負責將原始音訊轉換為 Noisy Latent；`denoise.py` 負責從 Noisy Latent 生成新的目標音訊。
+系統依賴 FFmpeg 進行多媒體格式轉換與合併，並使用 `diffusers` 套件載入 `ucsd-reach/musicldm` 模型進行推理。
 
-- **Frontend / Entry**：`process_video.py` 負責處理檔案 I/O、切割音訊、合併結果。
-- **AI Core**：依賴 `diffusers` 庫載入 `ucsd-reach/musicldm` 模型。
-- **External Tool**：使用系統安裝的 `FFmpeg` 進行格式轉換與影音合併。
+資料流向為：影片檔 -> 原始 WAV -> 切分片段 -> 加噪 (Latent) -> 降噪 (WAV) -> 合併 WAV -> 輸出影片。
 
 ```mermaid
 graph TD
-    User([使用者]) -->|放入影片| InputFolder[video_input/]
-    User -->|執行指令| Orchestrator[process_video.py]
+    User[User] -->|Input Video| InputDir[video_input/]
+    User -->|Execute| ProcessVideo[process_video.py]
     
-    subgraph "核心處理模組 (Core Modules)"
-        Orchestrator -->|1. 提取音訊| FFmpeg{FFmpeg 工具}
-        Orchestrator -->|2. 切割音訊| AudioSlicer[Torchaudio 切割]
-        Orchestrator -->|3. 調用加噪| AddNoise[add_noise.py]
-        Orchestrator -->|4. 調用降噪| Denoise[denoise.py]
-        Orchestrator -->|5. 合併影音| FFmpeg
-    end
-
-    subgraph "AI Inference (Diffusers)"
-        AddNoise -->|Load| Model[MusicLDM Pipeline]
-        Denoise -->|Load| Model
-    end
-
-    subgraph "資料流 (Data Flow)"
-        InputFolder --> Orchestrator
-        Orchestrator -->|Temp WAV| OutputTemp[output/temp_audio/]
-        AddNoise -->|Noisy Latents| OutputLatent[output/noisy_latents/]
-        OutputLatent --> Denoise
-        Denoise -->|Denoised WAV| OutputDenoised[output/denoised_parts/]
-        OutputDenoised --> Orchestrator
-        Orchestrator -->|Final MP4| OutputVideo[output/video/]
-    end
+    ProcessVideo -->|Extract Audio| FFmpeg1[FFmpeg System]
+    FFmpeg1 -->|Raw WAV| TempAudio[output/temp_audio/]
+    
+    ProcessVideo -->|Call| AddNoise[add_noise.py]
+    TempAudio -->|Read WAV| AddNoise
+    AddNoise -->|Load| Model[MusicLDM Pipeline]
+    AddNoise -->|Save Latent| NoisyLatents[output/noisy_latents/]
+    
+    ProcessVideo -->|Call| Denoise[denoise.py]
+    NoisyLatents -->|Read Latent| Denoise
+    Denoise -->|Inference| Model
+    Denoise -->|Save Processed WAV| DenoisedParts[output/denoised_parts/]
+    
+    ProcessVideo -->|Concat Audio| FinalAudio[Final Merged WAV]
+    ProcessVideo -->|Merge Audio/Video| FFmpeg2[FFmpeg System]
+    InputDir -->|Original Video Stream| FFmpeg2
+    FinalAudio --> FFmpeg2
+    FFmpeg2 -->|Result| OutputDir[output/video/]
 ```
 
 ## 系統流程說明 (System Flow)
-主要執行流程由 `process_video.py` 控制，採用「提取 -> 切分 -> 逐段轉換 -> 合併」的策略，以突破 MusicLDM 模型單次生成長度 (約 10.24 秒) 的限制。
+主要執行流程由 `process_video.py` 控制，針對每個輸入影片執行完整的 ETL (Extract, Transform, Load) 流程。
+關鍵步驟包含音訊長度切分 (Chunking)，以符合 MusicLDM 對輸入長度的限制 (約 10.24 秒)。
 
 ```mermaid
 flowchart TD
-    Start([啟動 process_video.py]) --> CheckEnv{檢查環境}
-    CheckEnv -->|無 FFmpeg| ErrorEnv([報錯提示安裝 FFmpeg])
-    CheckEnv -->|Pass| ScanDir[掃描 video_input/ 資料夾]
+    Start([Start]) --> CheckEnv{Check FFmpeg}
+    CheckEnv -- No --> Error[Print Error & Exit]
+    CheckEnv -- Yes --> ScanDir[Scan video_input/]
     
-    ScanDir -->|無影片| End([結束])
-    ScanDir -->|發現影片| LoopVideo[遍歷每個影片]
+    ScanDir --> HasFiles{Files Found?}
+    HasFiles -- No --> End([End])
+    HasFiles -- Yes --> LoopVideo[For Each Video]
     
-    LoopVideo --> Step1[提取全影片音訊 (ffmpeg)]
-    Step1 --> Step2[讀取並切分音訊 (每段 10.24s)]
+    LoopVideo --> Extract[Extract Audio via FFmpeg]
+    Extract --> LoadSplit[Load & Split into 10.24s Chunks]
     
-    Step2 --> LoopChunk[逐段處理迴圈]
+    LoadSplit --> LoopChunk[For Each Chunk]
+    LoopChunk --> SaveTemp[Save Temp WAV]
+    SaveTemp --> CallAddNoise[Call add_noise.py]
+    CallAddNoise --> GenLatent[Generate Noisy Latent .pt]
+    GenLatent --> CallDenoise[Call denoise.py]
+    CallDenoise --> GenAudio[Generate Denoised WAV]
+    GenAudio --> StorePart[Store in List]
     
-    subgraph "AI 處理迴圈"
-        LoopChunk --> SaveChunk[儲存暫存音訊段]
-        SaveChunk --> CallAddNoise[呼叫 add_noise_to_audio]
-        CallAddNoise --> LatentGen[生成 Noisy Latent (.pt)]
-        LatentGen --> CallDenoise[呼叫 denoise_audio]
-        CallDenoise --> GenAudio[生成重製音訊 .wav]
-    end
+    StorePart --> LoopChunk
+    LoopChunk -- All Chunks Done --> MergeParts[Concatenate Audio Parts]
+    MergeParts --> MuxAV[Merge Video & New Audio via FFmpeg]
+    MuxAV --> LoopVideo
     
-    GenAudio -->|下一段| LoopChunk
-    LoopChunk -->|所有段落完成| MergeAudio[合併所有新音訊段 (numpy contract)]
-    
-    MergeAudio --> MergeVideo[合併新音訊與原視訊 (ffmpeg)]
-    MergeVideo --> OutputSave[輸出至 output/video/]
-    OutputSave -->|下一個影片| LoopVideo
-    
-    LoopVideo -->|全部完成| Finish([任務完成])
+    LoopVideo -- All Videos Done --> Finish([Finish])
 ```
 
 ## 資料夾結構說明 (Folder Structure)
-本專案採用輸入/輸出分離的結構，中間產物與最終結果皆位於 `output/` 下。
 
-```
-/ (Project Root)
-├── MusicLDM/               # MusicLDM 原始碼或相關子模組 (參照 git submodule)
-├── interface/              # (可能包含網頁或圖形介面相關程式碼，未直接參與主流程)
-├── video_input/            # [輸入] 使用者需將待處理影片放入此處
-├── output/                 # [輸出] 所有生成的檔案存放處
-│   ├── temp_audio/         # [暫存] 原始提取的音訊與切分片段
-│   ├── noisy_latents/      # [暫存] 經過 add_noise 轉換後的 Latent 檔案 (.pt)
-│   ├── denoised_parts/     # [暫存] 經過 MusicLDM 重製後的音訊片段
-│   └── video/              # [最終結果] 合成好的 MP4 影片
-├── process_video.py        # [主程式] 整合完整流程的入口腳本
-├── add_noise.py            # [模組] 負責將音訊轉為 Latent 並加噪
-├── denoise.py              # [模組] 負責將 Noisy Latent 還原為音訊
-├── musicldm_environment.yml # Conda 環境設定檔
-└── README.md               # 本說明文件
-```
+*   `./` (專案根目錄)
+    *   `process_video.py`: 主程式入口，負責批次處理影片與流程控制。
+    *   `add_noise.py`: 功能模組，負責將音訊轉換為 Latent 並添加噪音。
+    *   `denoise.py`: 功能模組，負責從 Latent 執行擴散降噪生成音訊。
+    *   `MusicLDM/`: 包含專案相關庫或原始碼的目錄。
+    *   `musicldm_environment.yml`: Conda 環境設定檔。
+    *   `video_input/`: **[輸入]** 使用者需將待處理的影片檔案 (.mp4, .avi 等) 放入此處。
+    *   `output/`: **[輸出]** 系統執行產生的所有輸出檔案。
+        *   `video/`: 最終合成的結果影片。
+        *   `temp_audio/`: 提取出的原始音訊與暫存片段。
+        *   `noisy_latents/`: 中間產物，加噪後的 Latent tensor (.pt)。
+        *   `denoised_parts/`: 中間產物，分段處理後的音訊 (.wav)。
 
 ## 核心模組與重要檔案 (Key Modules & Files)
 
-### 1. `process_video.py` (Controller)
-- **職責**：自動化批次處理腳本。負責檔案管理、呼叫 FFmpeg、切割長音訊以適配模型限制，並串接加噪與降噪函式。
-- **關鍵函式**：
-  - `extract_audio()`: 從影片剝離音訊。
-  - `process_video()`: 核心邏輯，包含切割與迴圈。
-  - `merge_audio_video()`: 將生成音訊封裝回影片。
+| 檔案名稱 | 類型 | 功能職責 | 關鍵依賴 |
+| :--- | :--- | :--- | :--- |
+| `process_video.py` | Controller | 檢查環境、掃描檔案、調用 ffmpeg、切分音訊、整合子模組。 | `subprocess`, `torchaudio`, `numpy` |
+| `add_noise.py` | Processor | 載入音訊、重取樣、執行 SDEdit 的加噪步驟 (Forward Process)。 | `diffusers.MusicLDMPipeline`, `torch` |
+| `denoise.py` | Processor | 載入 Noisy Latent、執行 SDEdit 的降噪步驟 (Reverse Process)。 | `diffusers.MusicLDMPipeline`, `torch` |
 
-### 2. `add_noise.py` (Encoder & Noise Injector)
-- **職責**：將時域音訊 (WAV) 轉換為 Latent Representation，並根據設定的 `NOISE_LEVEL` 加入高斯雜訊。這是 SDEdit (Stochastic Differential Editing) 的第一步。
-- **關鍵產出**：`.pt` 檔案，包含 `noisy_latent`, `clean_latent`, `noise_level` 等資訊。
-
-### 3. `denoise.py` (Decoder & Generator)
-- **職責**：讀取加噪後的 Latent，使用 MusicLDM 模型根據 Prompt (如 "High quality music") 進行去噪生成。
-- **關鍵參數**：`PROMPT` (文字提示), `STEPS` (推論步數), `GUIDANCE_SCALE` (CFG Scale)。
-
-模組依賴關係如下：
+模組關係圖：
 
 ```mermaid
 classDiagram
     class ProcessVideo {
-        +VIDEO_INPUT_DIR
-        +VIDEO_OUTPUT_DIR
-        +process_video()
+        +VIDEO_INPUT_DIR : str
+        +process_video(video_path)
         +extract_audio()
         +merge_audio_video()
     }
-
-    class AddNoiseModule {
-        +add_noise_to_audio(audio_path, noise_level, seed)
+    class AddNoise {
+        +add_noise_to_audio()
         +load_audio()
+        +steps : int
     }
-
-    class DenoiseModule {
-        +denoise_audio(input_path, prompt, steps, seed)
+    class Denoise {
+        +denoise_audio()
+        +prompt : str
+        +guidance_scale : float
     }
-
-    class ExternalLib {
-        +Diffusers.MusicLDMPipeline
-        +FFmpeg
-        +Torchaudio
+    
+    ProcessVideo ..> AddNoise : Imports & Calls
+    ProcessVideo ..> Denoise : Imports & Calls
+    AddNoise ..> HuggingFace : Uses MusicLDMPipeline
+    Denoise ..> HuggingFace : Uses MusicLDMPipeline
+    
+    class HuggingFace {
+        diffusers
+        ucsd-reach/musicldm
     }
-
-    ProcessVideo --> AddNoiseModule : Import & Call
-    ProcessVideo --> DenoiseModule : Import & Call
-    ProcessVideo ..> ExternalLib : System Call (FFmpeg)
-    AddNoiseModule ..> ExternalLib : Uses Pipeline
-    DenoiseModule ..> ExternalLib : Uses Pipeline
 ```
 
 ## 安裝與環境需求 (Installation & Requirements)
 
 ### 系統需求
-- **OS**: Windows / Linux / macOS
-- **GPU**: 強烈建議使用 NVIDIA GPU (CUDA 支援)，因為 Diffusion Model 推論極為耗時。
-- **FFmpeg**: 必須安裝並加入系統環境變數 (PATH)。
+*   OS: Windows / Linux / macOS
+*   Python: 3.8+ (建議)
+*   CUDA 支援 (建議用於加速 PyTorch 與 MusicLDM 推理)
 
-### 語言與套件
-- **Python**: 建議 3.8+
-- **核心套件**:
-  - `torch`, `torchaudio`
-  - `diffusers` (Hugging Face)
-  - `numpy`, `scipy`
-  - `transformers`
+### 外部工具
+*   **FFmpeg**: 必須安裝並設定於系統 PATH 環境變數中。用於音訊提取與影片合成。
 
-### 安裝步驟
-1. 建立環境 (參考 `musicldm_environment.yml`):
-   ```bash
-   conda env create -f musicldm_environment.yml
-   conda activate musicldm
-   ```
-2. 確保 FFmpeg 可用:
-   ```bash
-   ffmpeg -version
-   ```
+### Python 套件
+主要依賴 (參考 `musicldm_environment.yml`):
+*   `torch`, `torchaudio`
+*   `diffusers`
+*   `transformers` (diffusers 依賴)
+*   `scipy`, `numpy`
+
+### 安裝步驟 (範例)
+```bash
+# 若使用 Conda
+conda env create -f musicldm_environment.yml
+conda activate musicldm
+
+# 或手動安裝 pip 套件
+pip install torch torchaudio diffusers transformers scipy numpy
+```
 
 ## 使用方式 (How to Use)
 
-### 1. 準備影片
-將您想要處理的影片檔案 (支援 `.mp4`, `.avi`, `.mov`, `.mkv`) 放入 `video_input/` 資料夾中。若資料夾不存在，請手動建立。
-
-### 2. 調整參數 (Optional)
-開啟 `process_video.py`，編輯上方的設定區塊：
-```python
-NOISE_LEVEL = 0.3             # 0.0~1.0，越高品質破壞越多，重生成分越高
-PROMPT = "High quality music" # 想要生成的音樂風格描述
-STEPS = 200                   # 生成步數，越高細節通常越好但越慢
-MODEL_ID = "ucsd-reach/musicldm"
-```
-
-### 3. 執行處理
-在終端機執行：
-```bash
-python process_video.py
-```
-程式會自動掃描 `video_input` 中的所有影片，依序進行處理。
-
-### 4. 取得結果
-處理完成後，請至 `output/video/` 資料夾查看檔名後綴為 `_processed.mp4` 的影片。
+1.  **準備影片**: 將您的影片檔案 (.mp4, .avi, .mov, .mkv) 放入 `video_input/` 資料夾中。若資料夾不存在請自行建立。
+2.  **調整設定 (可選)**: 開啟 `process_video.py` 修改開頭的設定區塊 (如 `PROMPT`, `NOISE_LEVEL`)。
+3.  **執行程式**:
+    ```bash
+    python process_video.py
+    ```
+4.  **查看結果**: 處理完成後，前往 `output/video/` 查看生成的 `_processed.mp4` 影片。
 
 ## 設定說明 (Configuration)
-主要設定參數位於各 Python 腳本的頂部全域變數區：
 
-| 參數 | 所在檔案 | 預設值 | 說明 |
-|------|----------|--------|------|
-| `NOISE_LEVEL` | `process_video.py` / `add_noise.py` | 0.3 | 決定保留多少原音訊特徵。數值小則接近原音；數值大則接近純生成。 |
-| `PROMPT` | `process_video.py` / `denoise.py` | "High quality music" | 指導生成的文字提示。 |
-| `NEGATIVE_PROMPT` | `process_video.py` | "noise, low quality" | 負面提示，告訴模型不想要什麼。 |
-| `STEPS` | `process_video.py` | 200 | 擴散模型的去噪步數。 |
-| `SEED` | `process_video.py` | 42 | 固定隨機種子，確保結果可重現。 |
+所有可調整參數皆位於 Python 腳本開頭的「設定區塊」全域變數中。
+
+**`process_video.py` 主要設定:**
+*   `NOISE_LEVEL` (float): 預設 `0.3`。決定保留多少原始音訊特徵。值越高變化越大。
+*   `STEPS` (int): 預設 `200`。擴散模型的採樣步數。
+*   `PROMPT` (str): 預設 `"High quality music"`。引導生成風格的文字提示。
+*   `NEGATIVE_PROMPT` (str): 預設 `"noise, low quality"`。
+*   `GUIDANCE_SCALE` (float): 預設 `1.5`。Classifier-Free Guidance 強度。
+*   `MODEL_ID` (str): 預設 `"ucsd-reach/musicldm"`。
+*   `SEED` (int): 預設 `42`。固定種子以確保結果可重現。
+
+**注意**: `add_noise.py` 與 `denoise.py` 內亦有相同參數設定，若單獨執行這兩個腳本時需注意參數同步。但在透過 `process_video.py` 執行時，其參數主要由 `process_video.py` 定義與控制 (雖然代碼中目前是各個檔案獨立定義變數，修改時建議三者同步確認)。
 
 ## 開發者指南 (Developer Guide)
-- **程式碼修改路徑**：
-  - 若要改變音訊預處理邏輯 (如 Sample Rate)，請修改 `add_noise.py` 中的 `load_audio`。
-  - 若要更換模型 (如使用 AudioLDM)，請修改 `MODEL_ID` 並確保 `diffusers` Pipeline 相容。
-  - 若要調整影片合併參數 (如 bitrate)，請修改 `process_video.py` 中的 `merge_audio_video` 函式。
+
+### 建議閱讀順序
+1.  `process_video.py`: 理解整體 ETL 流程與 FFmpeg 指令操作。
+2.  `add_noise.py`: 理解如何使用 `MusicLDMPipeline` 取得 VAE Latent 並手動加噪。
+3.  `denoise.py`: 理解如何將 Latent 傳回 Pipeline 並使用 `latents` 參數進行 SDEdit。
+
+### 修改注意事項
+*   **音訊長度**: MusicLDM 模型通常針對 10.24 秒 (16k 取樣率) 進行訓練。`process_video.py` 中的 `chunk_samples` 設定與此相關，修改時需謹慎。
+*   **記憶體使用**: 載入 Diffusion Model 需要較大 VRAM。若遇 OOM (Out of Memory)，可嘗試降低 `chunk_samples` 或使用 CPU (但速度會極慢)。
+*   **同步性**: 目前 `add_noise.py` 和 `denoise.py` 的參數是寫死在各自檔案開頭的，`process_video.py` 雖然有定義常數但實際呼叫時並未完全覆蓋所有子模組的預設值 (除了透過函式參數傳遞的部分)。建議在 `process_video.py` 統一管理並傳遞所有參數。
 
 ## 已知限制與待辦事項 (Limitations & TODO)
 
-### 已知限制 (Limitations)
-- **長度限制**：MusicLDM 模型原生限制約 10.24 秒。本系統透過切分 (Chunking) 解決，但段落間可能會有極微小的接縫或風格不連貫。
-- **處理速度**：Diffusion Model 推論單段需時較長，處理長影片會非常耗時。
-- **FFmpeg 依賴**：必須依賴外部 FFmpeg 執行檔，無法純 Python 執行。
+### 限制
+*   **音訊接縫**: 由於採用切塊分別處理 (Chunking)，合併後的音訊在切分點可能會有不連續或爆音 (Clipping) 的聽感。
+*   **執行速度**: 依賴 GPU 運算，處理長影片會非常耗時。
+*   **參數同步**: 部分參數分散在三個檔案中，維護上較為不便。
 
-### 待辦事項 (TODO)
-- [ ] 實作 Overlap-add 機制以消除段落間的接縫爆音。
-- [ ] 支援批次處理多個 Prompt (針對影片不同段落)。
-- [ ] 加入進度條顯示 (目前僅 print 文字進度)。
+### TODO
+*   [ ] 實作 Overlap-Add 機制以消除音訊切分處的接縫。
+*   [ ] 將所有參數提取至獨立的 `config.yaml` 或 `config.py` 統一管理。
+*   [ ] 增加批次處理時的進度條顯示 (tqdm)。
+*   [ ] 支援更多音訊格式輸入。
 
 ## 補充說明 (Notes)
-- 首次執行時，`diffusers` 會自動下載 `ucsd-reach/musicldm` 模型權重 (約數 GB)，請確保網路連線暢通。
-- 暫存檔案 (`output/temp_audio` 等) 預設不會自動刪除，以便除錯。若硬碟空間不足請手動清理。
+*   本專案生成的 `output/` 資料夾可能會佔用大量磁碟空間 (尤其是 Latent 檔案)，建議定期清理。
+*   若遇到 FFmpeg 錯誤，請優先檢查 FFmpeg 版本與系統環境變數設定。
